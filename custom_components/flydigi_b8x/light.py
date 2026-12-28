@@ -18,6 +18,13 @@ class B8XLight(B8XEntity, LightEntity):
     def is_on(self):
         return self.coordinator.data.light if self.coordinator.data else None
 
+    @property
+    def extra_state_attributes(self):
+        status = self.coordinator.data
+        if not status:
+            return None
+        return {'b8x_effect': status.effect_name or f'0x{status.effect:02X}'}
+
     async def async_turn_on(self, **kwargs):
         await self.coordinator.async_control('light', True)
 

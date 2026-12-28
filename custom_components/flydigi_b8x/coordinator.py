@@ -9,6 +9,7 @@ from homeassistant.components import bluetooth
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
+from .protocol import CAPTURE_FIRMWARE
 from .session import exchange
 
 _LOGGER = logging.getLogger(__name__)
@@ -21,6 +22,8 @@ class B8XCoordinator(DataUpdateCoordinator):
         self.entry = entry
         self.address = entry.data['address']
         self.enabled = entry.data.get('connection_enabled', True)
+        self.allow_high_wind = False
+        self._firmware_version = None
         self._lock = asyncio.Lock()
         self._active = None
 
@@ -33,7 +36,13 @@ class B8XCoordinator(DataUpdateCoordinator):
                     raise UpdateFailed('B8X has no connectable Bluetooth advertisement')
                 client = await establish_connection(BleakClientWithServiceCache, device,
                     'Flydigi B8X', max_attempts=1, timeout=12)
-                return await exchange(client, command)
+                status = await exchange(
+                    client, command, firmware_version=self._firmware_version,
+                    probe_firmware=command is None and self._firmware_version is None,
+                    allow_high_wind=self.allow_high_wind,
+                )
+                self._firmware_version = status.firmware_version
+                return status
         finally:
             if client is not None:
                 with contextlib.suppress(Exception):
@@ -63,11 +72,23 @@ class B8XCoordinator(DataUpdateCoordinator):
         try:
             status = await self._run((kind, value))
         except Exception as err:
+            # A firmware mismatch or failed confirmation warrants a fresh probe.
+            self._firmware_version = None
             raise HomeAssistantError(f'B8X control was not confirmed: {err}') from err
         self.async_set_updated_data(status)
 
+    async def async_allow_high_wind(self, enabled):
+        # Local permission only. Never change the physical setting implicitly.
+        async with self._lock:
+            if enabled and (not self.enabled or self._firmware_version != CAPTURE_FIRMWARE):
+                raise HomeAssistantError('Extended wind requires B8X firmware 0.5.5')
+            self.allow_high_wind = enabled
+            self.async_update_listeners()
+
     async def async_pause(self):
         self.enabled = False
+        self.allow_high_wind = False
+        self._firmware_version = None
         if self._active is not None:
             self._active.cancel()
             await asyncio.gather(self._active, return_exceptions=True)

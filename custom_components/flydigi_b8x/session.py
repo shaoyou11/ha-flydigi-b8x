@@ -1,50 +1,100 @@
 """Short-lived BLE transactions, with physical status confirmation."""
 import asyncio
 import contextlib
+import logging
+from dataclasses import replace
 
-from .protocol import NOTIFY, WRITE, STATUS_QUERY, parse_status, light_command, level_command
+from .protocol import (
+    FIRMWARE_QUERY, NORMAL_MAX, NOTIFY, STATUS_QUERY, WRITE,
+    effect_command, level_command, light_command, parse_firmware, parse_status,
+)
+
+_LOGGER = logging.getLogger(__name__)
+FIRMWARE_TIMEOUT = 2
+STATUS_TIMEOUT = 8
 
 
-async def exchange(client, command=None):
-    queue = asyncio.Queue(maxsize=8)
+def _confirmed(before, after, packet):
+    if packet[0] == 0x10:
+        return after.light == bool(packet[1])
+    if after.overclock or after.cold_protection != before.cold_protection:
+        return False
+    if packet[0] == 0x50:
+        return (after.light and after.effect == packet[1]
+                and before.mode_raw == after.mode_raw
+                and bytes.fromhex(before.raw)[3:7] == bytes.fromhex(after.raw)[3:7])
+    # Confirm all four grouped fields, including the raw wind bytes.
+    return (after.mode_raw == packet[1]
+            and bytes.fromhex(after.raw)[3:7] == packet[2:6])
+
+
+async def exchange(client, command=None, *, firmware_version=None,
+                   probe_firmware=False, allow_high_wind=False):
+    """Only accept a matching notification received during the current request."""
+    pending = None
 
     def notified(sender, data):
+        if pending is None:
+            return
+        future, parse = pending
+        if future.done():
+            return
         try:
-            status = parse_status(data)
+            result = parse(data)
         except ValueError:
             return
-        if queue.full():
-            queue.get_nowait()
-        queue.put_nowait(status)
+        if result is not None:
+            future.set_result(result)
+
+    async def request(packet, parse, timeout=STATUS_TIMEOUT):
+        nonlocal pending
+        future = asyncio.get_running_loop().create_future()
+        pending = future, parse
+        try:
+            async with asyncio.timeout(timeout):
+                await client.write_gatt_char(WRITE, packet, response=True)
+                return await future
+        finally:
+            pending = None
 
     subscribed = False
     try:
         await client.start_notify(NOTIFY, notified)
         subscribed = True
-        await client.write_gatt_char(WRITE, STATUS_QUERY, response=True)
-        status = await asyncio.wait_for(queue.get(), 8)
+        if command is not None:
+            kind, expected = command
+            # Never authorize experimental writes from cached firmware alone.
+            high_request = kind == 'wind' and type(expected) is int and expected > NORMAL_MAX
+            # A cold-level write can also carry the current high wind setting.
+            if kind == 'effect' or (allow_high_wind and (kind == 'cold' or high_request)):
+                firmware_version = await request(FIRMWARE_QUERY, parse_firmware, FIRMWARE_TIMEOUT)
+
+        status = await request(STATUS_QUERY, parse_status)
         if command is None:
-            return status
-        kind, expected = command
-        packet = light_command(expected) if kind == 'light' else level_command(status, kind, expected)
-        before = status
-        # Discard packets queued before the write, never confirm from cached state.
-        while not queue.empty():
-            queue.get_nowait()
-        await client.write_gatt_char(WRITE, packet, response=True)
-        async with asyncio.timeout(8):
-            while True:
-                status = await queue.get()
-                actual = status.light if kind == 'light' else (
-                    status.mode_raw if kind == 'mode' else
-                    status.wind_level if kind == 'wind' else status.cold_level)
-                preserved = kind == 'light' or ((kind == 'mode' or status.mode_raw == before.mode_raw)
-                    and bytes.fromhex(status.raw)[6] == bytes.fromhex(before.raw)[6]
-                    and (status.cold_level == before.cold_level and status.wind_level == before.wind_level
-                         if kind == 'mode' else status.cold_level == before.cold_level if kind == 'wind'
-                         else status.wind_level == before.wind_level))
-                if actual == expected and preserved:
-                    return status
+            if probe_firmware:
+                # Older firmware may not answer. Keep the successful status read.
+                try:
+                    firmware_version = await request(FIRMWARE_QUERY, parse_firmware, FIRMWARE_TIMEOUT)
+                except Exception as err:
+                    _LOGGER.debug('Optional B8X firmware query failed: %s', err)
+                    firmware_version = None
+            return replace(status, firmware_version=firmware_version)
+
+        before = replace(status, firmware_version=firmware_version)
+        if kind == 'light':
+            packet = light_command(expected)
+        elif kind == 'effect':
+            packet = effect_command(before, expected)
+        else:
+            packet = level_command(before, kind, expected, allow_high_wind=allow_high_wind)
+
+        def confirmation(data):
+            after = parse_status(data)
+            if _confirmed(before, after, packet):
+                return replace(after, firmware_version=firmware_version)
+            return None
+
+        return await request(packet, confirmation)
     finally:
         if subscribed:
             with contextlib.suppress(Exception):
