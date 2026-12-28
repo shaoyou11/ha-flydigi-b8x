@@ -1,0 +1,29 @@
+name: B8X 0.3.0b1 prerelease
+on:
+  push:
+    branches: [release/b8x-0.3.0b1]
+permissions:
+  contents: write
+jobs:
+  prerelease:
+    if: github.repository == 'shaoyou11/ha-flydigi-b8x' && github.event.created
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Publish tested B8X build for HACS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: shaoyou11/ha-flydigi-b8x
+        run: |
+          set -eu
+          test "$(gh api repos/$GH_REPO/actions/runs/52192343393 --jq '.head_sha + ":" + .conclusion')" = '3d26bf3d26136a584c0bb558e64e3bb21ac9599e:success'
+          gh release create v0.3.0b1 --prerelease --target 3d26bf3d26136a584c0bb558e64e3bb21ac9599e \
+            --title 'v0.3.0b1 手动风速与灯效测试版' --notes-file - <<'NOTES'
+          供 HACS 手动选择的预发布版，尚待 B8X 实机验证。安装后请重启 Home Assistant。
+
+          - 修正冷面负温小数，增加固件版本只读查询和保护状态显示。
+          - 固件 0.5.5 可选手动 4600–5500 风速和八种灯效，默认关闭。保留短时连接，不提供超频或关闭保护的操作。
+          - 退出高风速测试前请先调回 4500 或以下，关闭授权不会自动降速。
+
+          [实机验证清单](https://github.com/shaoyou11/ha-flydigi-b8x/blob/3d26bf3d26136a584c0bb558e64e3bb21ac9599e/docs/b8x-validation.md)
+          NOTES
