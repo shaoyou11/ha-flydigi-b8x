@@ -32,8 +32,13 @@ async def exchange(client, command=None, *, firmware_version=None,
                    probe_firmware=False, allow_high_wind=False):
     """Only accept a matching notification received during the current request."""
     pending = None
+    # Some B8X units announce their version before start_notify returns.
+    # Keep only strict version frames from this connection, never early status.
+    versions = set()
 
     def notified(sender, data):
+        with contextlib.suppress(ValueError):
+            versions.add(parse_firmware(data))
         if pending is None:
             return
         future, parse = pending
@@ -61,26 +66,31 @@ async def exchange(client, command=None, *, firmware_version=None,
     try:
         await client.start_notify(NOTIFY, notified)
         subscribed = True
-        if command is not None:
-            kind, expected = command
-            # Never authorize experimental writes from cached firmware alone.
-            high_request = kind == 'wind' and type(expected) is int and expected > NORMAL_MAX
-            # A cold-level write can also carry the current high wind setting.
-            if kind == 'effect' or (allow_high_wind and (kind == 'cold' or high_request)):
-                firmware_version = await request(FIRMWARE_QUERY, parse_firmware, FIRMWARE_TIMEOUT)
+        kind, expected = command if command is not None else (None, None)
+        high_request = kind == 'wind' and type(expected) is int and expected > NORMAL_MAX
+        experimental = kind == 'effect' or (allow_high_wind and (kind == 'cold' or high_request))
+        if experimental and not versions:
+            # Allow a notification queued just after subscription to arrive.
+            await asyncio.sleep(0.15)
+            if not versions:
+                await request(FIRMWARE_QUERY, parse_firmware, FIRMWARE_TIMEOUT)
 
         status = await request(STATUS_QUERY, parse_status)
-        if command is None:
-            if probe_firmware:
-                # Older firmware may not answer. Keep the successful status read.
-                try:
-                    firmware_version = await request(FIRMWARE_QUERY, parse_firmware, FIRMWARE_TIMEOUT)
-                except Exception as err:
-                    _LOGGER.debug('Optional B8X firmware query failed: %s', err)
-                    firmware_version = None
-            return replace(status, firmware_version=firmware_version)
-
+        if command is None and probe_firmware and not versions:
+            try:
+                await request(FIRMWARE_QUERY, parse_firmware, FIRMWARE_TIMEOUT)
+            except Exception as err:
+                _LOGGER.debug('Optional B8X firmware query failed: %r', err)
+                firmware_version = None
+        if len(versions) > 1:
+            raise ValueError('Conflicting B8X firmware notifications')
+        if versions:
+            firmware_version = next(iter(versions))
+        elif experimental:
+            raise ValueError('No fresh B8X firmware confirmation')
         before = replace(status, firmware_version=firmware_version)
+        if command is None:
+            return before
         if kind == 'light':
             packet = light_command(expected)
         elif kind == 'effect':

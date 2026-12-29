@@ -245,8 +245,30 @@ class ScriptedClient:
 
 
 class ExtendedSessionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_subscription_announcement(self):
+        class Announce(ScriptedClient):
+            async def start_notify(self, uuid, callback):
+                await super().start_notify(uuid, callback)
+                callback(None, VERSION)
+        client = Announce([FRAME])
+        result = await session.exchange(client, probe_firmware=True)
+        self.assertEqual(result.firmware_version, '0.5.5')
+        self.assertEqual(client.writes, [p.STATUS_QUERY])
+        client = Announce([MANUAL], [STOPPED])
+        await session.exchange(client, ('wind', 5500), allow_high_wind=True)
+        self.assertEqual(client.writes[0], p.STATUS_QUERY)
+        client = Announce([b'0.5.6\0', MANUAL])
+        with self.assertRaises(ValueError):
+            await session.exchange(client, ('wind', 5500), allow_high_wind=True)
+        self.assertEqual(client.writes, [p.STATUS_QUERY])
+
+    async def test_version_during_status(self):
+        client = ScriptedClient([VERSION, FRAME])
+        result = await session.exchange(client, probe_firmware=True)
+        self.assertEqual(result.firmware_version, '0.5.5')
+
     async def test_optional_firmware_interleaving_and_cache(self):
-        client = ScriptedClient([VERSION, FRAME], [MANUAL, b'0..5\0', VERSION])
+        client = ScriptedClient([FRAME], [MANUAL, b'0..5\0', VERSION])
         status = await session.exchange(client, probe_firmware=True)
         self.assertEqual(client.writes, [b'\x13', b'\x52\x00'])
         self.assertEqual((status.mode_raw, status.firmware_version), (0, '0.5.5'))
